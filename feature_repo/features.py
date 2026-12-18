@@ -16,6 +16,8 @@ TODO (Student Deliverable):
 4. Apply your definitions with `feast -c feature_repo apply` after building features.
 """
 
+# This file tells Feast which features exist and where they are!
+
 from __future__ import annotations
 
 import os
