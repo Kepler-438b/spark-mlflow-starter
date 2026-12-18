@@ -21,9 +21,80 @@ TODO (Student Deliverable):
 from __future__ import annotations
 
 import argparse
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from feature_repo.features import OFFLINE_FEATURES_URI
+import pandas as pd
+from feast import FeatureStore
+from pyspark.sql import DataFrame, Window
+from pyspark.sql import functions as F
+
+from feature_repo.features import OFFLINE_FEATURES_URI, employee, employee_churn_features
+from src.common.spark_session import get_spark_session
+
+OVERTIME_THRESHOLD_HOURS = 9.0
+
+
+def compute_rolling_features(df: DataFrame) -> DataFrame:
+    """Add leak-free rolling 7-day and 30-day behavioral features per employee.
+
+    The input has one row per employee per calendar day, so N rows equal N days. Each window
+    ends at the current row (0), so a row never sees later dates. An employee's first rows
+    use however many days are available so far.
+    """
+    per_employee = Window.partitionBy("emp_id").orderBy("event_timestamp")
+    last_7_days = per_employee.rowsBetween(-6, 0)
+    last_30_days = per_employee.rowsBetween(-29, 0)
+
+    is_overtime = F.when(F.col("daily_hours") > OVERTIME_THRESHOLD_HOURS, 1).otherwise(0)
+
+    return (
+        df.withColumn("avg_daily_hours_7d", F.avg("daily_hours").over(last_7_days))
+        .withColumn("avg_daily_hours_30d", F.avg("daily_hours").over(last_30_days))
+        .withColumn("overtime_days_7d", F.sum(is_overtime).over(last_7_days))
+        .withColumn("weekend_work_days_30d", F.sum("is_weekend_work").over(last_30_days))
+        .withColumn("avg_billable_ratio_30d", F.avg("billable_ratio").over(last_30_days))
+        .withColumn("created_timestamp", F.current_timestamp())
+    )
+
+
+def write_offline_features(features: DataFrame, output_uri: str) -> None:
+    """Overwrite the offline feature table as Parquet in MinIO.
+
+    Spark's S3 connector uses the `s3a://` scheme, while Feast and pyarrow use `s3://`. Both
+    refer to the same object path.
+    """
+    spark_uri = output_uri.replace("s3://", "s3a://", 1)
+    features.write.mode("overwrite").parquet(spark_uri)
+
+
+def materialize_features(feast_repo: Path, start: datetime, end: datetime) -> FeatureStore:
+    """Register the Feast definitions and load each employee's latest features into Redis."""
+    store = FeatureStore(repo_path=str(feast_repo))
+    store.apply([employee, employee_churn_features])
+    store.materialize(start_date=start, end_date=end)
+    return store
+
+
+def verify_historical_features(store: FeatureStore, expected: pd.DataFrame) -> None:
+    """Check that Feast returns the values known at the requested time, not later ones.
+
+    `expected` holds one day of features for a few employees. Querying at noon that day must
+    return exactly that day's row, even though the table also contains later dates.
+    """
+    columns = [field.name for field in employee_churn_features.features]
+    expected = expected.sort_values("emp_id").reset_index(drop=True)
+    entities = expected[["emp_id", "event_timestamp"]].copy()
+    entities["event_timestamp"] = pd.to_datetime(entities["event_timestamp"], utc=True) + timedelta(
+        hours=12
+    )
+
+    actual = store.get_historical_features(
+        entity_df=entities,
+        features=[f"{employee_churn_features.name}:{name}" for name in columns],
+    ).to_df()
+    actual = actual.sort_values("emp_id").reset_index(drop=True)
+    pd.testing.assert_frame_equal(actual[columns], expected[columns], check_dtype=False)
 
 
 def run(
@@ -33,11 +104,54 @@ def run(
     skip_materialize: bool = False,
 ) -> None:
     """Compute PySpark rolling features and materialize them into Feast."""
-    # TODO (Student — Milestone 1): Implement PySpark Window feature engineering
-    # and Feast offline/online materialization.
-    raise NotImplementedError(
-        "TODO (Milestone 1): Implement PySpark rolling features and Feast materialization."
+    spark = get_spark_session(
+        "build-features",
+        # Spark's default (INT96) loses the UTC marker when Feast/pyarrow read the file.
+        extra_conf={"spark.sql.parquet.outputTimestampType": "TIMESTAMP_MICROS"},
     )
+    try:
+        raw = spark.read.parquet(str(input_path))
+        features = compute_rolling_features(raw)
+        features.select(
+            "emp_id",
+            "event_timestamp",
+            "daily_hours",
+            "avg_daily_hours_7d",
+            "avg_daily_hours_30d",
+            "overtime_days_7d",
+            "weekend_work_days_30d",
+            "avg_billable_ratio_30d",
+        ).orderBy("emp_id", "event_timestamp").show(10)
+
+        write_offline_features(features, output_uri)
+        print(f"Wrote offline features to {output_uri}")
+
+        if skip_materialize:
+            return
+
+        # Epoch seconds avoid the driver's local timezone when converting to Python datetimes.
+        bounds = raw.select(
+            F.min(F.unix_timestamp("event_timestamp")).alias("start"),
+            F.max(F.unix_timestamp("event_timestamp")).alias("end"),
+        ).first()
+        start = datetime.fromtimestamp(bounds["start"], tz=UTC)
+        end = datetime.fromtimestamp(bounds["end"], tz=UTC)
+
+        midpoint = (start + (end - start) / 2).date()
+        sample = (
+            features.filter(F.to_date("event_timestamp") == F.lit(midpoint))
+            .orderBy("emp_id")
+            .limit(5)
+            .toPandas()
+        )
+
+        store = materialize_features(feast_repo, start, end)
+        print(f"Materialized features into Redis for {start:%Y-%m-%d} to {end:%Y-%m-%d}")
+
+        verify_historical_features(store, sample)
+        print(f"Verified point-in-time features for {len(sample)} employees on {midpoint}")
+    finally:
+        spark.stop()
 
 
 def parse_args() -> argparse.Namespace:
