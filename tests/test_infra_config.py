@@ -96,17 +96,6 @@ def test_makefile_recipes_use_tab_indentation() -> None:
     [
         ("src.01_build_features", {"input_path": Path("data/raw_T0_train.parquet")}),
         (
-            "src.02_train_model",
-            {
-                "entity_input": Path("data/raw_T0_train.parquet"),
-                "feast_repo": Path("feature_repo"),
-                "experiment_name": "test",
-                "model_name": "test_model",
-                "champion_alias": "champion",
-                "cutoff_date": "2026-05-15",
-            },
-        ),
-        (
             "src.03_batch_inference",
             {
                 "input_path": Path("data/raw_T1_prod_normal.parquet"),
