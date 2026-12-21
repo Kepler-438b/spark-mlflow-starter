@@ -62,14 +62,16 @@ INTERVENTION_COST_EUR = 2_000.0
 PRIMARY_METRIC = "business_profit_eur"
 TIEBREAK_METRIC = "roc_auc"
 # MLflow 3 saves scikit-learn models with skops, which only loads types on an allow-list.
-# These are the extra (safe) types our two pipelines contain; MLflow stores the list with the
-# model, so Milestone 3 can load it via `models:/...@champion` without extra arguments.
-SKOPS_TRUSTED_TYPES = [
-    "numpy.dtype",
-    "collections.OrderedDict",
-    "lightgbm.basic.Booster",
-    "lightgbm.sklearn.LGBMClassifier",
-]
+# The exact helper types inside a fitted pipeline differ between scikit-learn / LightGBM
+# versions, so the list is read from the model we have just trained ourselves. MLflow stores
+# it with the model, so Milestone 3 can load `models:/...@champion` without extra arguments.
+
+
+def skops_trusted_types(model: object) -> list[str]:
+    """Types skops needs to be told are safe for this (self-trained) model."""
+    import skops.io
+
+    return sorted(skops.io.get_untrusted_types(data=skops.io.dumps(model)))
 
 
 def train_and_log_candidate(
@@ -131,7 +133,7 @@ def train_and_log_candidate(
             name="model",
             signature=signature,
             input_example=input_example,
-            skops_trusted_types=SKOPS_TRUSTED_TYPES,
+            skops_trusted_types=skops_trusted_types(final_model),
         )
 
         print(
