@@ -103,4 +103,35 @@ make lint
 docker compose logs -f grafana mlflow
 ```
 
-<!-- TODO (Student): Add notes on any port conflicts, Feast S3 registry debugging, or Grafana alert reload steps you encountered. -->
+### Troubleshooting notes
+
+**Windows:** GNU `make` is usually not installed, so use `.\scripts\run.ps1 -Task <task>`. In Git Bash, container paths such as `/tmp/file` are rewritten to Windows paths. Run `export MSYS_NO_PATHCONV=1` first.
+
+**"failed to connect to the docker API":** Docker Desktop is not running. Start it and wait until the engine is ready.
+
+**Port already in use:** change the port in `.env` (for example `POSTGRES_PORT=5433` or `MLFLOW_PORT=5001`) and run the `up` task again. This only changes the port on your computer; containers still use the original ports.
+
+**R2 download fails with AccessDenied or finds no manifest:** check `R2_PREFIX`. The archive is under `course-2026/archives`. After editing `.env`, run `docker compose up -d spark-jupyter`, because a running container keeps the old values.
+
+**Low disk space:** the images and build cache need more than 20 GB. `docker system df` shows the usage, and `docker builder prune` clears the build cache for all Docker projects.
+
+**Feast registry (S3):**
+- "FileSource path does not exist" from `feast plan` or `feast apply` is expected before the first `build-features` run.
+- Check what is registered with `docker compose exec -T spark-jupyter feast -c feature_repo feature-views list`.
+- The registry is stored at `s3://feast-offline/registry/registry.db`. If it is missing, run `build-features` again.
+
+**Grafana alerts:**
+- Alert rules are loaded at startup. After editing `drift_alerts.yml`, run `docker compose restart grafana`.
+- Rules are checked every 10 seconds, so allow about 20 seconds after `monitor`.
+- Pushgateway keeps the last values of each batch, so the `T2_drift` alerts keep firing until they are removed:
+  ```bash
+  curl -X DELETE http://localhost:9091/metrics/job/corptech_churn_drift/batch/T2_drift
+  ```
+- To photograph the healthy state, run the monitoring for `T1_normal` before `T2_drift`.
+
+**Drift history in Postgres:** the time column is `evaluated_at` (the query in `SANITY_CHECKS.md` uses `created_at`, which does not exist):
+```bash
+docker compose exec -T postgres psql -U mlops -d mlops_monitoring -c "SELECT batch_name, dataset_drift_detected, round(max_feature_psi::numeric, 3) AS max_psi, round(enps_missing_ratio::numeric, 3) AS enps_null, evaluated_at FROM drift_runs ORDER BY id;"
+```
+
+**Tests:** `test_student_skeletons_raise_not_implemented` expects Milestones 1, 3 and 4 to be unfinished, so it fails once they are implemented. With the stack running, it also adds a `T1_normal` row to `drift_runs`.
